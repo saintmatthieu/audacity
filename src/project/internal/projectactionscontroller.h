@@ -115,6 +115,7 @@ private:
 
     muse::IInteractive::Button askAboutSavingProject(IAudacityProjectPtr project);
     bool confirmCloseWithUnsavedChanges(const IAudacityProjectPtr& project);
+    bool stopOngoingRecording();
     bool doCloseOpenedProject(bool quitApp);
 
     muse::Ret canSaveProject() const;

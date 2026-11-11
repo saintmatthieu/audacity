@@ -520,16 +520,24 @@ bool ProjectActionsController::confirmCloseWithUnsavedChanges(const IAudacityPro
         return false;
     }
 
-    if (btn == IInteractive::Button::Save) {
-        if (recordController()->isRecording() && !recordController()->stopRecording()) {
-            LOGE() << "Couldn't stop an ongoing recording. Aborting project close.";
-            return false;
-        }
-        if (!saveProject()) {
-            return false;
-        }
+    if (!stopOngoingRecording()) {
+        return false;
     }
 
+    if (btn == IInteractive::Button::Save && !saveProject()) {
+        return false;
+    }
+
+    return true;
+}
+
+//! NOTE Before saving, or the recording is not saved; before closing anyway, or the project is closed under it
+bool ProjectActionsController::stopOngoingRecording()
+{
+    if (recordController()->isRecording() && !recordController()->stopRecording()) {
+        LOGE() << "Couldn't stop an ongoing recording. Aborting project close.";
+        return false;
+    }
     return true;
 }
 
