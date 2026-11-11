@@ -481,8 +481,12 @@ muse::Ret ProjectActionsController::closeProject()
     return Ret(closeOpenedProject(false));
 }
 
-bool ProjectActionsController::closeOpenedProject(const bool quitApp)
+bool ProjectActionsController::closeOpenedProject(const bool quitApp, std::function<void()> onClosedLater)
 {
+    if (m_isProjectClosing) {
+        return false;
+    }
+
     const IAudacityProjectPtr project = globalContext()->currentProject();
     if (!project) {
         return true;
@@ -491,7 +495,8 @@ bool ProjectActionsController::closeOpenedProject(const bool quitApp)
     // In case the user pressed Ctrl+W while dragging something ...
     trackeditInteraction()->notifyAboutCancelDragEdit();
 
-    if (!confirmCloseWithUnsavedChanges(project)) {
+    if (project->hasUnsavedChanges()) {
+        askAboutSavingThenClose(project, quitApp, std::move(onClosedLater));
         return false;
     }
 
@@ -508,37 +513,53 @@ bool ProjectActionsController::quitDiscardingUnsavedChanges()
     return true;
 }
 
-bool ProjectActionsController::confirmCloseWithUnsavedChanges(const IAudacityProjectPtr& project)
+void ProjectActionsController::askAboutSavingThenClose(const IAudacityProjectPtr& project, const bool quitApp,
+                                                       std::function<void()> onClosedLater)
 {
-    if (!project->hasUnsavedChanges()) {
-        return true;
-    }
+    m_isProjectClosing = true;
 
-    const IInteractive::Button btn = askAboutSavingProject(project);
+    //! NOTE A promise keeps its callbacks, and what they capture, alive for good: the project is held weakly
+    const auto onAnswer = [this, weakProject = std::weak_ptr(project), quitApp, onClosedLater](IInteractive::Button btn) {
+        const IAudacityProjectPtr project = weakProject.lock();
+        const bool closed = project && closeAsAnswered(project, btn, quitApp);
 
-    if (btn == IInteractive::Button::Cancel) {
-        return false;
-    }
+        //! NOTE Only now may a project be closed again, which is what `onClosedLater` typically does
+        m_isProjectClosing = false;
 
-    if (!stopOngoingRecording()) {
-        return false;
-    }
+        if (closed && onClosedLater) {
+            onClosedLater();
+        }
+    };
 
-    if (btn == IInteractive::Button::Save && !saveProject()) {
-        return false;
-    }
-
-    return true;
+    askAboutSavingProject(project).onResolve(this, [onAnswer](const IInteractive::Result& result) {
+        onAnswer(result.standardButton());
+    });
 }
 
-//! NOTE Before saving, or the recording is not saved; before closing anyway, or the project is closed under it
-bool ProjectActionsController::stopOngoingRecording()
+//! Saves or not, as answered to `askAboutSavingProject`, then closes: whether the project was closed
+bool ProjectActionsController::closeAsAnswered(const IAudacityProjectPtr& project, const IInteractive::Button btn,
+                                               const bool quitApp)
 {
-    if (recordController()->isRecording() && !recordController()->stopRecording()) {
-        LOGE() << "Couldn't stop an ongoing recording. Aborting project close.";
+    switch (btn) {
+    case IInteractive::Button::Save:
+        if (!stopOngoingRecording()) {
+            return false;
+        }
+        if (!saveProject()) {
+            return false;
+        }
+        return finishClosingProject(project, quitApp);
+    case IInteractive::Button::DontSave:
+        if (!stopOngoingRecording()) {
+            return false;
+        }
+        return finishClosingProject(project, quitApp);
+    case IInteractive::Button::Cancel:
+        return false;
+    default:
+        assert(false);
         return false;
     }
-    return true;
 }
 
 bool ProjectActionsController::doCloseOpenedProject(const bool quitApp)
@@ -560,6 +581,21 @@ bool ProjectActionsController::doCloseOpenedProject(const bool quitApp)
     // In case the user pressed Ctrl+W while dragging something ...
     trackeditInteraction()->notifyAboutCancelDragEdit();
 
+    return finishClosingProject(project, quitApp);
+}
+
+//! NOTE Before saving, or the recording is not saved; before closing anyway, or the project is closed under it
+bool ProjectActionsController::stopOngoingRecording()
+{
+    if (recordController()->isRecording() && !recordController()->stopRecording()) {
+        LOGE() << "Couldn't stop an ongoing recording. Aborting project close.";
+        return false;
+    }
+    return true;
+}
+
+bool ProjectActionsController::finishClosingProject(const IAudacityProjectPtr& project, const bool quitApp)
+{
     if (project->isCloudProject() && !askAboutStoppingCloudSync()) {
         return false;
     }
@@ -857,7 +893,7 @@ muse::io::paths_t ProjectActionsController::selectImportFiles()
     return filePaths;
 }
 
-IInteractive::Button ProjectActionsController::askAboutSavingProject(IAudacityProjectPtr project)
+muse::async::Promise<IInteractive::Result> ProjectActionsController::askAboutSavingProject(IAudacityProjectPtr project)
 {
     std::string title;
 
@@ -870,14 +906,12 @@ IInteractive::Button ProjectActionsController::askAboutSavingProject(IAudacityPr
 
     std::string body = muse::trc("project", "Your changes will be lost if you don’t save them.");
 
-    IInteractive::Result result = interactive()->warningSync(title, body, interactive()->buttonDataList({
+    return interactive()->warning(title, body, {
         IInteractive::Button::DontSave,
         IInteractive::Button::Cancel,
         IInteractive::Button::Save
-    }), int(IInteractive::Button::Save), { IInteractive::Option::WithIcon },
-                                                             muse::trc("project", "Unsaved changes"));
-
-    return result.standardButton();
+    }, IInteractive::Button::Save, { IInteractive::Option::WithIcon },
+                                  muse::trc("project", "Unsaved changes"));
 }
 
 Ret ProjectActionsController::canSaveProject() const
