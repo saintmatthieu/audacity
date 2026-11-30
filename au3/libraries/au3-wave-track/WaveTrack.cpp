@@ -1346,6 +1346,196 @@ void ClipEdgeFades::Restore(WaveTrack& track, const std::function<double(double)
         }
     }
 }
+
+//! Value of `envelope` just before (`leftLimit`) or just after absolute time `t`.
+//! They differ where two points share `t`, making a discontinuity.
+double EnvelopeValueAt(const Envelope& envelope, double t, bool leftLimit, double sampleDur)
+{
+    const auto relT = t - envelope.GetOffset();
+    std::optional<double> value;
+    for (size_t i = 0; i < envelope.GetNumberOfPoints(); ++i) {
+        const auto& point = envelope[static_cast<int>(i)];
+        if (std::abs(point.GetT() - relT) < sampleDur / 2) {
+            value = point.GetVal();
+            if (leftLimit) {
+                break;
+            }
+        } else if (point.GetT() > relT) {
+            break;
+        }
+    }
+    return value.has_value() ? *value : envelope.GetValue(t);
+}
+
+//! The envelopes of the clips over a time range, to give them to whichever clips cover that range
+//! after ClearAndPaste cleared, split or merged them.
+class ClipEnvelopes
+{
+public:
+    //! Remembers the envelopes of the clips of `track` over [t0, t1]
+    ClipEnvelopes(const WaveTrack& track, double t0, double t1);
+
+    bool IsTrivial() const;
+
+    //! Replaces the envelopes of the clips of `track` over where [t0, t1] went with the remembered ones.
+    //! `newTime` tells where a time of the remembered envelopes is in `track`.
+    void Restore(WaveTrack& track, const std::function<double(double)>& newTime) const;
+
+private:
+    struct Segment {
+        double t0 = 0.0;
+        double t1 = 0.0;
+        std::shared_ptr<const Envelope> envelope;
+    };
+
+    //! `segment.envelope` over [segment.t0, segment.t1], with its points moved by `newTime`, in absolute time.
+    static Envelope Warp(const Segment& segment, double newT0, double newT1,
+                         const std::function<double(double)>& newTime, double sampleDur);
+
+    //! Replaces the envelope of `clip` over [t0, t1] with `envelope`
+    static void Replace(WaveClip& clip, double t0, double t1, const Envelope& envelope, double sampleDur);
+
+    std::vector<Segment> m_segments;
+};
+
+ClipEnvelopes::ClipEnvelopes(const WaveTrack& track, double t0, double t1)
+{
+    for (const auto& clip : track.Intervals()) {
+        const auto start = std::max(t0, clip->GetPlayStartTime());
+        const auto end = std::min(t1, clip->GetPlayEndTime());
+        if (end > start) {
+            m_segments.push_back({ start, end, std::make_shared<Envelope>(clip->GetEnvelope()) });
+        }
+    }
+}
+
+bool ClipEnvelopes::IsTrivial() const
+{
+    return std::all_of(m_segments.begin(), m_segments.end(),
+                       [](const Segment& segment) { return segment.envelope->IsTrivial(); });
+}
+
+Envelope ClipEnvelopes::Warp(const Segment& segment, double newT0, double newT1,
+                             const std::function<double(double)>& newTime, double sampleDur)
+{
+    const auto& envelope = *segment.envelope;
+    Envelope warped { envelope };
+    warped.Clear();
+    warped.SetOffset(0.0); // so that relative times are absolute
+    warped.Insert(newT0, EnvelopeValueAt(envelope, segment.t0, false, sampleDur));
+    const auto offset = envelope.GetOffset();
+    for (size_t i = 0; i < envelope.GetNumberOfPoints(); ++i) {
+        const auto& point = envelope[static_cast<int>(i)];
+        const auto t = offset + point.GetT();
+        if (t > segment.t0 + sampleDur / 2 && t < segment.t1 - sampleDur / 2) {
+            warped.Insert(std::clamp(newTime(t), newT0, newT1), point.GetVal());
+        }
+    }
+    warped.Insert(newT1, EnvelopeValueAt(envelope, segment.t1, true, sampleDur));
+    return warped;
+}
+
+void ClipEnvelopes::Replace(WaveClip& clip, double t0, double t1, const Envelope& envelope, double sampleDur)
+{
+    const auto& old = clip.GetEnvelope();
+    const auto offset = old.GetOffset();
+    auto rebuilt = std::make_unique<Envelope>(old);
+    rebuilt->Clear();
+
+    const auto addPoint = [&](double t, double value) {
+        const auto relT = t - offset;
+        const auto n = rebuilt->GetNumberOfPoints();
+        if (n > 0) {
+            const auto& last = (*rebuilt)[static_cast<int>(n - 1)];
+            if (std::abs(last.GetT() - relT) < sampleDur / 2 && std::abs(last.GetVal() - value) < 1e-6) {
+                return;
+            }
+        }
+        rebuilt->Insert(relT, value);
+    };
+
+    const auto emitOldPoints = [&](auto&& pred) {
+        for (size_t i = 0; i < old.GetNumberOfPoints(); ++i) {
+            const auto& point = old[static_cast<int>(i)];
+            if (pred(offset + point.GetT())) {
+                addPoint(offset + point.GetT(), point.GetVal());
+            }
+        }
+    };
+
+    // The old envelope before t0, also over the hidden data
+    emitOldPoints([&](double t) { return t < t0 - sampleDur / 2; });
+    if (t0 > clip.GetSequenceStartTime() + sampleDur / 2) {
+        addPoint(t0, EnvelopeValueAt(old, t0, true, sampleDur));
+    }
+    // The new envelope over [t0, t1]
+    addPoint(t0, EnvelopeValueAt(envelope, t0, false, sampleDur));
+    for (size_t i = 0; i < envelope.GetNumberOfPoints(); ++i) {
+        const auto& point = envelope[static_cast<int>(i)];
+        const auto t = envelope.GetOffset() + point.GetT();
+        if (t > t0 + sampleDur / 2 && t < t1 - sampleDur / 2) {
+            addPoint(t, point.GetVal());
+        }
+    }
+    addPoint(t1, EnvelopeValueAt(envelope, t1, true, sampleDur));
+    // The old envelope after t1
+    if (t1 < clip.GetSequenceEndTime() - sampleDur / 2) {
+        addPoint(t1, EnvelopeValueAt(old, t1, false, sampleDur));
+    }
+    emitOldPoints([&](double t) { return t > t1 + sampleDur / 2; });
+
+    // The points added at t0 and t1 are only needed where they make a difference, i.e., where the envelope is
+    // discontinuous or bends. Elsewhere, the neighbouring points already give the same values.
+    // Same tolerance as in Envelope.cpp
+    constexpr auto valueTolerance = 0.001;
+    for (auto i = static_cast<int>(rebuilt->GetNumberOfPoints()) - 1; i >= 0; --i) {
+        const auto point = (*rebuilt)[i];
+        const auto t = offset + point.GetT();
+        if (std::abs(t - t0) >= sampleDur / 2 && std::abs(t - t1) >= sampleDur / 2) {
+            continue;
+        }
+        const auto leftBefore = EnvelopeValueAt(*rebuilt, t, true, sampleDur);
+        const auto rightBefore = EnvelopeValueAt(*rebuilt, t, false, sampleDur);
+        rebuilt->Delete(i);
+        const auto leftAfter = EnvelopeValueAt(*rebuilt, t, true, sampleDur);
+        const auto rightAfter = EnvelopeValueAt(*rebuilt, t, false, sampleDur);
+        if (std::abs(leftBefore - leftAfter) > valueTolerance || std::abs(rightBefore - rightAfter) > valueTolerance) {
+            rebuilt->Insert(i, point);
+        }
+    }
+
+    // Keep the envelope trivial if it is flat at the default value
+    bool flat = true;
+    for (size_t i = 0; i < rebuilt->GetNumberOfPoints(); ++i) {
+        flat = flat && std::abs((*rebuilt)[static_cast<int>(i)].GetVal() - rebuilt->GetDefaultValue()) < 1e-6;
+    }
+    if (flat) {
+        rebuilt->Clear();
+    }
+
+    clip.SetEnvelope(std::move(rebuilt));
+}
+
+void ClipEnvelopes::Restore(WaveTrack& track, const std::function<double(double)>& newTime) const
+{
+    const auto sampleDur = 1.0 / track.GetRate();
+    for (const auto& segment : m_segments) {
+        // Clip times are on samples, and so must be the segment's new times
+        const auto newT0 = track.SnapToSample(newTime(segment.t0));
+        const auto newT1 = track.SnapToSample(newTime(segment.t1));
+        if (newT1 - newT0 < sampleDur / 2) {
+            continue;
+        }
+        const auto warped = Warp(segment, newT0, newT1, newTime, sampleDur);
+        for (const auto& clip : track.Intervals()) {
+            const auto t0 = std::max(newT0, clip->GetPlayStartTime());
+            const auto t1 = std::min(newT1, clip->GetPlayEndTime());
+            if (t1 - t0 >= sampleDur / 2) {
+                Replace(*clip, t0, t1, warped, sampleDur);
+            }
+        }
+    }
+}
 }
 
 //
@@ -1493,6 +1683,11 @@ void WaveTrack::ClearAndPasteAtSameTempo(
 
     // Removes the fades from the track until the end
     const ClipEdgeFades edgeFades { track, t0, t1 };
+
+    // Clearing and pasting replaces the envelopes over [t0, t1] with that of `src`. If `src` has none, we want
+    // to keep the original one, and if it does, to make sure it survives the merging and splitting below.
+    const auto srcEnvelopes = ClipEnvelopes { src, srcStartTime, srcEndTime };
+    const auto envelopes = ClipEnvelopes { track, t0, t1 };
 
     constexpr auto split = true; // Do not move the remaining right part of the clip back to the left.
     constexpr auto moveClips = false;
@@ -1669,6 +1864,12 @@ void WaveTrack::ClearAndPasteAtSameTempo(
         const auto delta = LongSamplesToTime(1);
         track.Join(t0 - delta, t0 + delta, {}, false /* evenIfPitchOrSpeedMismatch */);
         track.Join(t1 - delta, t1 + delta, {}, false /* evenIfPitchOrSpeedMismatch */);
+    }
+
+    if (!srcEnvelopes.IsTrivial()) {
+        srcEnvelopes.Restore(track, [t0](double t) { return t0 + t; });
+    } else if (!envelopes.IsTrivial()) {
+        envelopes.Restore(track, newTime);
     }
 
     edgeFades.Restore(track, newTime);
