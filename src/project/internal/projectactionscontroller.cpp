@@ -107,7 +107,13 @@ void ProjectActionsController::init()
     cd->onRequest(this, PROJECT_IMPORT_COMMAND, [this](const Params& params) { return importFiles(params); });
     cd->onRequest(this, PROJECT_IMPORT_STARTUP_MEDIA_COMMAND, [this](const Params& params) { return importStartupMedia(params); });
 
-    cd->onRequest(this, PROJECT_SAVE_COMMAND, [this]() { return Ret(saveProject(SaveMode::Save)); });
+    cd->onRequest(this, PROJECT_SAVE_COMMAND, [this](const Params& params) {
+        if (params.count(PROJECT_SAVE_KIND_PARAM) && params.at(PROJECT_SAVE_KIND_PARAM).toString() == "at") {
+            const muse::io::path_t path = params.count(PROJECT_PATH_PARAM) ? params.at(PROJECT_PATH_PARAM).toPath() : muse::io::path_t();
+            return path.empty() ? make_ret(Ret::Code::BadArgs) : Ret(saveProject(path));
+        }
+        return Ret(saveProject(SaveMode::Save));
+    });
     cd->onRequest(this, PROJECT_SAVE_TO_CLOUD_COMMAND, [this]() { return Ret(saveProject(SaveMode::Save, SaveLocationType::Cloud)); });
     //! TODO AU4: decide whether to implement these functions from scratch in AU4 or
     //! to install our own implementation of the UI (BasicUI API)

@@ -92,7 +92,10 @@ const std::vector<CommandInfo> commandInfos = {
         TranslatableString("command", "&Save"),
         //: Command description: shown as a tooltip; can be a full sentence
         TranslatableString("command_description", "Save"),
-        InputSchema(),
+        InputSchema({
+                { PROJECT_SAVE_KIND_PARAM, Arg(DataType::String, "\"at\" to save at `path`, without asking where", Presence::Optional) },
+                { PROJECT_PATH_PARAM, Arg(DataType::String, "Path to save the project at, with kind \"at\"", Presence::Optional) },
+            }),
         Decoration(),
         Availability::All
     },
