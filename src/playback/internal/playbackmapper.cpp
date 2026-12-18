@@ -43,7 +43,7 @@ void PlaybackMapper::post()
 void PlaybackMapper::seek(double time)
 {
     takeInputs();
-    resync(toSamples(time), ResyncReason::NotLoopAdjustment);
+    resync(toSamples(time), ResyncReason::Seek);
 }
 
 double PlaybackMapper::playheadTime() const
@@ -107,8 +107,13 @@ void PlaybackMapper::resync(int64_t playheadSample, ResyncReason reason)
     // When playing a selection, it takes precedence over the loop. At least that's the current UX spec, may change.
     if (m_inputs.selection) {
         const auto selectionEnd = toSamples(m_inputs.selection->end);
-        // If the playhead hasn't escaped of the selection, it stops at its end.
+        // Only a seek lets the playhead escape the selection: then it plays on to the playable end.
         if (playheadSample <= selectionEnd) {
+            m_seekedPastTheSelection = false;
+        } else if (reason == ResyncReason::Seek) {
+            m_seekedPastTheSelection = true;
+        }
+        if (!m_seekedPastTheSelection) {
             mapping.end = selectionEnd;
         }
     } else if (m_inputs.loop) {

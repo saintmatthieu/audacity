@@ -19,12 +19,15 @@
 #include <QTimer>
 
 #include <chrono>
+#include <memory>
 #include <optional>
 
 struct TransportSequences;
 class PlayRegion;
 
 namespace au::playback {
+class PlaybackMapper;
+
 class Au3Player : public IPlayer, public muse::async::Asyncable, public muse::Contextable
 {
     muse::GlobalInject<au::audio::IAudioEngine> audioEngine;
@@ -39,7 +42,8 @@ public:
     bool isBusy() const override;
 
     void play(std::optional<muse::secs_t> startTime = std::nullopt) override;
-    void playRange(const PlaybackRegion& range) override;
+    void playSelection(const PlaybackRegion& selection, std::optional<muse::secs_t> startTime = std::nullopt) override;
+    void setPlayedSelection(const PlaybackRegion& selection) override;
     void seek(const muse::secs_t newPosition, bool applyIfPlaying = false) override;
     void rewind() override;
     void stop() override;
@@ -50,8 +54,6 @@ public:
     PlaybackStatus playbackStatus() const override;
     muse::async::Channel<PlaybackStatus> playbackStatusChanged() const override;
     muse::ValNt<bool> reachedEnd() const override;
-
-    bool isPlayingWithDefaultPolicy() const override;
 
     PlaybackRegion playbackRegion() const override;
     void setPlaybackRegion(const PlaybackRegion& region) override;
@@ -102,7 +104,9 @@ private:
         const unsigned long long consumedSamples;
     };
 
-    //! Tells the stream's mapper of play region changes
+    //! What the stream plays. The policy owns the mapper
+    std::weak_ptr<PlaybackMapper> m_playbackMapper;
+    std::optional<PlaybackRegion> m_playedSelection;
     Observer::Subscription m_playRegionSubscription;
 
     std::optional<TargetPoint> m_currentTarget;

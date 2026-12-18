@@ -61,7 +61,8 @@ static_assert(sizeof(PlaybackMapping) % sizeof(std::uintptr_t) == 0);
 
 //! The one place that decides where playback goes: the selection being played, the loop, the playable end and seeks
 /*!
- * - A selection being played bounds playback while it is at or before its end, and the loop is then ignored.
+ * - A selection being played bounds playback, and the loop is then ignored, unless playback was seeked past its end.
+ *   Its end moved behind playback ends it; moved past it, it bounds playback again.
  * - An active loop captures playback at or before its end: left of it, playback rolls into it, and it wraps at its end.
  *   A loop end moved left of a looping playback keeps it captured within an allowance, after which it wraps.
  * - Otherwise playback stops at the playable end.
@@ -89,6 +90,7 @@ private:
     using Mapping = detail::PlaybackMapping;
 
     enum class ResyncReason {
+        Seek,
         LoopAdjustment,
         NotLoopAdjustment,
     };
@@ -110,6 +112,7 @@ private:
     // Engine thread
     double m_sampleRate = 0.0;
     Inputs m_inputs;
+    bool m_seekedPastTheSelection = false;
     Mapping m_mapping;
     int64_t m_deviceSample = 0;
 

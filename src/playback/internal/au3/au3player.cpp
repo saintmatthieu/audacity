@@ -89,19 +89,15 @@ bool Au3Player::isBusy() const
 }
 
 namespace {
-void updatePlaybackMapper(PlaybackMapper& mapper, const PlayRegion& playRegion, double playableEndTime)
+//! The play region is the loop when active
+void updatePlaybackMapper(PlaybackMapper& mapper, const PlayRegion& playRegion, double playableEndTime,
+                          const std::optional<PlaybackRegion>& playedSelection)
 {
     mapper.setPlayableEnd(playableEndTime);
-    if (playRegion.Active()) {
-        mapper.setSelection(std::nullopt);
-        mapper.setLoop(Loop { playRegion.GetStart(), playRegion.GetEnd() });
-    } else {
-        mapper.setLoop(std::nullopt);
-        const double start = playRegion.GetStart();
-        const double end = playRegion.GetEnd();
-        const bool isSelection = std::isfinite(start) && std::isfinite(end) && start < end;
-        mapper.setSelection(isSelection ? std::optional { Selection { start, end } } : std::nullopt);
-    }
+    mapper.setLoop(playRegion.Active() ? std::optional { Loop { playRegion.GetStart(), playRegion.GetEnd() } } : std::nullopt);
+    mapper.setSelection(playedSelection
+                        ? std::optional { Selection { playedSelection->start, playedSelection->end } }
+                        : std::nullopt);
 }
 }
 
@@ -141,6 +137,9 @@ void Au3Player::play(std::optional<muse::secs_t> startTime)
     double t0 = playRegion.GetStart();
     double t1 = playRegion.GetEnd();
     double latestEnd = DomAccessor::playableEndTime(projectRef());
+    if (m_playedSelection) {
+        latestEnd = std::max(latestEnd, m_playedSelection->end.to_double());
+    }
 
     if (t1 == t0) {
         // move t0 to valid range
@@ -164,7 +163,7 @@ void Au3Player::play(std::optional<muse::secs_t> startTime)
     }
 
     const auto mapper = std::make_shared<PlaybackMapper>(ProjectRate::Get(project).GetRate());
-    updatePlaybackMapper(*mapper, playRegion, playableEndTime());
+    updatePlaybackMapper(*mapper, playRegion, playableEndTime(), m_playedSelection);
 
     PlayTracksOptions opts;
     opts.playbackMapper = mapper;
@@ -173,10 +172,10 @@ void Au3Player::play(std::optional<muse::secs_t> startTime)
 
     const muse::Ret ret = doPlayTracks(TrackList::Get(project), t0, t1, std::move(opts));
     if (ret) {
-        // The policy owns the mapper
-        m_playRegionSubscription = ViewInfo::Get(project).playRegion.Subscribe([this, weakMapper = std::weak_ptr { mapper }](auto&) {
-            if (const auto playbackMapper = weakMapper.lock()) {
-                updatePlaybackMapper(*playbackMapper, ViewInfo::Get(projectRef()).playRegion, playableEndTime());
+        m_playbackMapper = mapper;
+        m_playRegionSubscription = ViewInfo::Get(project).playRegion.Subscribe([this](auto&) {
+            if (const auto playbackMapper = m_playbackMapper.lock()) {
+                updatePlaybackMapper(*playbackMapper, ViewInfo::Get(projectRef()).playRegion, playableEndTime(), m_playedSelection);
             }
         });
         m_playbackStatus.set(PlaybackStatus::Running);
@@ -185,26 +184,44 @@ void Au3Player::play(std::optional<muse::secs_t> startTime)
     }
 }
 
-void Au3Player::playRange(const PlaybackRegion& range)
+void Au3Player::playSelection(const PlaybackRegion& selection, std::optional<muse::secs_t> startTime)
 {
-    IF_ASSERT_FAILED(range.isValid()) {
+    IF_ASSERT_FAILED(selection.isValid()) {
         return;
     }
 
-    //! NOTE: a non-default policy plays the exact range once,
-    //! regardless of the play region and loop region
-    PlayTracksOptions opts;
-    opts.isDefaultPolicy = false;
-
-    playTracks(Au3TrackList::Get(projectRef()), range.start.to_double(), range.end.to_double(), opts);
+    m_playedSelection = selection;
+    play(startTime.value_or(selection.start));
 }
 
+void Au3Player::setPlayedSelection(const PlaybackRegion& selection)
+{
+    if (!m_playedSelection || !selection.isValid()) {
+        return;
+    }
+
+    m_playedSelection = selection;
+    if (const auto playbackMapper = m_playbackMapper.lock()) {
+        updatePlaybackMapper(*playbackMapper, ViewInfo::Get(projectRef()).playRegion, playableEndTime(), m_playedSelection);
+    }
+}
+
+//! Plays the tracks from `startTime` to `endTime`, regardless of the loop region
 muse::Ret Au3Player::playTracks(TrackList& trackList, double startTime, double endTime, const PlayTracksOptions& options)
 {
     m_playRegionSubscription.Reset();
+    m_playedSelection.reset();
+    const auto mapper = std::make_shared<PlaybackMapper>(ProjectRate::Get(projectRef()).GetRate());
+    mapper->setPlayableEnd(endTime);
+    mapper->setSelection(Selection { startTime, endTime });
 
-    muse::Ret ret = doPlayTracks(trackList, startTime, endTime, options);
+    PlayTracksOptions opts = options;
+    opts.streamStartTime = startTime;
+    opts.playbackMapper = mapper;
+
+    muse::Ret ret = doPlayTracks(trackList, startTime, endTime, opts);
     if (ret) {
+        m_playbackMapper = mapper;
         m_playbackStatus.set(PlaybackStatus::Running);
     }
     return ret;
@@ -222,7 +239,6 @@ muse::Ret Au3Player::doPlayTracks(TrackList& trackList, double startTime, double
     AudacityProject& project = projectRef();
 
     au::audio::IAudioEngine::StartTransportOptions engineOptions;
-    engineOptions.isDefaultPolicy = options.isDefaultPolicy;
     engineOptions.sampleRate = ProjectRate::Get(project).GetRate();
     engineOptions.streamStartTime = options.streamStartTime;
     engineOptions.playbackMapper = options.playbackMapper;
@@ -273,6 +289,8 @@ void Au3Player::rewind()
 
 void Au3Player::stop()
 {
+    m_playedSelection.reset();
+
     if (m_playbackStatus.val == PlaybackStatus::Stopped) {
         return;
     }
@@ -346,11 +364,6 @@ muse::async::Channel<PlaybackStatus> Au3Player::playbackStatusChanged() const
 muse::ValNt<bool> Au3Player::reachedEnd() const
 {
     return m_reachedEnd;
-}
-
-bool Au3Player::isPlayingWithDefaultPolicy() const
-{
-    return audioEngine()->transportUsesDefaultPolicy();
 }
 
 PlaybackRegion Au3Player::playbackRegion() const
