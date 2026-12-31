@@ -70,6 +70,7 @@ time warp info and AudioIOListener and whether the playback is looped.
 #include "au3-audio-devices/DeviceManager.h"
 
 #include <cfloat>
+#include <cstdint>
 #include <cstring>
 #include <math.h>
 #include <stdlib.h>
@@ -83,6 +84,13 @@ time warp info and AudioIOListener and whether the playback is looped.
 
 #ifdef HAVE_ALLOCA_H
 #include <alloca.h>
+#endif
+
+#if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+#define AUDIOIO_HAS_SSE_CSR 1
+#elif defined(_M_ARM64)
+#include <float.h>
 #endif
 
 #include "portaudio.h"
@@ -1893,9 +1901,34 @@ double AudioIO::GetTransportTime()
 //
 //////////////////////////////////////////////////////////////////////
 
+namespace {
+// Make the calling thread treat subnormal floats as zero (FTZ + DAZ).
+// Recursive filters (e.g. reverb comb/allpass feedback) decay into the
+// subnormal range on quiet input, where x86 arithmetic is 10-100x slower.
+// The affected values are below ~-758 dB, so this is inaudible.
+// The flags are per-thread; call this on every thread that runs DSP.
+void DisableDenormals()
+{
+#if defined(AUDIOIO_HAS_SSE_CSR)
+    // Bit 15 = FTZ (flush-to-zero), bit 6 = DAZ (denormals-are-zero)
+    _mm_setcsr(_mm_getcsr() | 0x8040);
+#elif defined(__aarch64__)
+    // FPCR bit 24 = FZ; on AArch64 it flushes both inputs and outputs
+    uint64_t fpcr;
+    __asm__ __volatile__ ("mrs %0, fpcr" : "=r" (fpcr));
+    __asm__ __volatile__ ("msr fpcr, %0" : : "r" (fpcr | (uint64_t { 1 } << 24)));
+#elif defined(_M_ARM64)
+    unsigned int current;
+    _controlfp_s(&current, _DN_FLUSH, _MCW_DN);
+#endif
+}
+}
+
 //! Sits in a thread loop reading and writing audio.
 void AudioIO::AudioThread(AudioIO& audioIO, std::atomic<bool>& finish)
 {
+    DisableDenormals();
+
     enum class ProcessingState {
         eSkipProcessing, ePrimeProcessing, eCallbackProcessing
     } lastState = ProcessingState::eSkipProcessing;
